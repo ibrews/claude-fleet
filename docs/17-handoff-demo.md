@@ -12,17 +12,19 @@ To put a model on the receiving end, run the following on macOS or Linux with a 
 npm run demo:handoff -- --codex
 ```
 
+Set `FLEET_DEMO_CODEX_MODEL` to select a specific model available to your account.
+
 ## 0:00–1:00 · Send to a specific session
 
 The sender commits a five-field handoff packet and a tiny source file in Git. The packet names the goal, prior decisions, the source, evidence, and one next check. The bus message carries the packet's exact Git commit and SHA-256. `SEND` shows the message ID and queued state.
 
 ## 1:00–2:00 · See listener delivery
 
-The receiver polls as `receiver/review`. `RECEIVE` shows that the bus delivered the message. At this point the receipt has a delivery timestamp and an empty acknowledgment timestamp. The demo also checks that a different session cannot claim it.
+The receiver polls as `receiver/review`. `RECEIVE` shows that the bus delivered the message. At this point the receipt has a delivery timestamp and an empty acknowledgment timestamp. The demo also checks that acknowledgment requires the addressed session’s credential.
 
 ## 2:00–3:00 · Open the pinned context
 
-`CONTEXT` shows the exact packet revision and `VERIFY` shows its digest. The demo checks that a wrong digest fails. The receiver sees the verified task packet and can go straight to `dispatch.json`.
+`CONTEXT` shows the exact packet revision and `VERIFY` shows its digest. The demo checks that a wrong digest fails. The receiver reads `dispatch.json` from the same commit. The demo edits the working copy after committing so either receiver must use the pinned bytes to pass.
 
 ## 3:00–4:00 · Verify the receiver's response
 

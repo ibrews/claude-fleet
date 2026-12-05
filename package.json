@@ -1,6 +1,6 @@
 {
   "name": "claude-fleet",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Self-hosted coordination bus for AI agents with Git-pinned handoffs and explicit acknowledgments",
   "engines": {
     "node": ">=14.0.0"

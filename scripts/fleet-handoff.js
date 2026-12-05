@@ -10,14 +10,17 @@ const MAX_BYTES = 16 * 1024;
 const FIELDS = ['goal', 'decisions', 'source', 'evidence', 'next_check'];
 const PREFIX = 'Fleet handoff v1: ';
 
+function gitReader(repo, maxBytes) {
+  return (command, ...values) => execFileSync('git', ['--no-replace-objects', '-C', repo, command, ...values], {
+    maxBuffer: maxBytes + 1,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+}
+
 function readHandoff(ref, repo = '.') {
   if (!REF.test(ref)) throw new Error('use a full commit ID and fleet/handoffs/<name>.json');
   const commit = ref.split(':')[0];
-  const args = ['--no-replace-objects', '-C', repo];
-  const git = (command, ...values) => execFileSync('git', [...args, command, ...values], {
-    maxBuffer: MAX_BYTES + 1,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const git = gitReader(repo, MAX_BYTES);
 
   let bytes;
   try {
@@ -43,7 +46,7 @@ function readHandoff(ref, repo = '.') {
     typeof packet[field] === 'string' && packet[field].trim())) {
     throw new Error('handoff requires nonempty strings for ' + FIELDS.join(', '));
   }
-  return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+  return { bytes, packet, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
 function makeEnvelope(ref, repo) {
@@ -51,11 +54,33 @@ function makeEnvelope(ref, repo) {
   return PREFIX + ref + ' sha256=' + sha256;
 }
 
-function verifyHandoff(ref, repo, expected) {
+function verifiedPacket(ref, repo, expected) {
   if (!SHA256.test(expected)) throw new Error('provide a 64-character lowercase --sha256');
-  const { bytes, sha256 } = readHandoff(ref, repo);
-  if (sha256 !== expected) throw new Error('handoff SHA-256 mismatch');
-  return bytes;
+  const handoff = readHandoff(ref, repo);
+  if (handoff.sha256 !== expected) throw new Error('handoff SHA-256 mismatch');
+  return handoff;
+}
+
+function verifyHandoff(ref, repo, expected) {
+  return verifiedPacket(ref, repo, expected).bytes;
+}
+
+function verifySource(ref, repo = '.', expected) {
+  const { packet } = verifiedPacket(ref, repo, expected);
+  const source = packet.source;
+  if (source.split('/').some(part => !part || part === '.' || part === '..')
+    || /[:\\\x00-\x1f\x7f]/.test(source)) {
+    throw new Error('handoff source must be a repository-relative file path');
+  }
+  const object = ref.split(':')[0] + ':' + source;
+  const maxBytes = 1024 * 1024;
+  const git = gitReader(repo, maxBytes);
+  let size;
+  try { size = Number(git('cat-file', '-s', object)); }
+  catch { throw new Error('handoff source is unavailable at the pinned commit'); }
+  if (size > maxBytes) throw new Error('handoff source exceeds 1 MiB');
+  try { return git('cat-file', 'blob', object); }
+  catch { throw new Error('handoff source is unavailable as a file at the pinned commit'); }
 }
 
 function parseEnvelope(body) {
@@ -67,4 +92,4 @@ function parseEnvelope(body) {
   return { ref, sha256 };
 }
 
-module.exports = { makeEnvelope, parseEnvelope, verifyHandoff };
+module.exports = { makeEnvelope, parseEnvelope, verifyHandoff, verifySource };

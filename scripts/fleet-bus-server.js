@@ -26,11 +26,9 @@
 // (queued). Restarting the server clears the queue — this is intentionally
 // ephemeral, not a replacement for the durable git inbox.
 //
-// Auth (optional): set FLEET_BUS_TOKEN to require senders to pass a
-// matching X-Fleet-Token header. Unset by default — same trust model as the
-// rest of claude-fleet, which assumes a private Tailscale mesh. The token
-// also gates acknowledgment and receipt APIs. Legacy reads remain open.
-//
+// The bus binds to loopback by default. Remote binds require a shared token.
+// Poll, inbox, and acknowledgments also require a provisioned session token.
+
 // Roles — durable ownership for a recurring job (e.g. "build-orchestrator"),
 // so a free-text session slug can't silently collide the way two sessions
 // registering the same string did in the field (see docs/16-session-bus.md
@@ -58,6 +56,38 @@ const { parseEnvelope } = require('./fleet-handoff');
 
 const PORT = parseInt(process.env.PORT || process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || '4100', 10);
 const TOKEN = process.env.FLEET_BUS_TOKEN || '';
+const HOST = process.env.FLEET_BUS_HOST || '127.0.0.1';
+if (HOST !== '127.0.0.1' && HOST !== '::1' && !TOKEN.trim()) {
+  throw new Error('FLEET_BUS_TOKEN is required for a non-loopback bind');
+}
+
+function sessionKey(machine, session) {
+  return JSON.stringify([machine, session]);
+}
+
+function loadRecipientTokens(filename) {
+  const tokens = new Map();
+  if (!filename) return tokens;
+  try {
+    const entries = JSON.parse(fs.readFileSync(filename, 'utf8'));
+    if (!Array.isArray(entries)) throw new Error();
+    const used = new Set([TOKEN]);
+    for (const { machine, session, token } of entries) {
+      if (typeof machine !== 'string' || !machine.trim() || typeof session !== 'string'
+        || !session.trim() || session !== session.trim() || typeof token !== 'string'
+        || !/^[a-f0-9]{64}$/.test(token) || used.has(token)) throw new Error();
+      const key = sessionKey(machine.trim().toLowerCase(), session);
+      if (tokens.has(key)) throw new Error();
+      tokens.set(key, token);
+      used.add(token);
+    }
+  } catch {
+    throw new Error('Invalid FLEET_BUS_RECIPIENTS_FILE: use unique machine/session pairs and distinct 64-character lowercase hex tokens');
+  }
+  return tokens;
+}
+
+const recipientTokens = loadRecipientTokens(process.env.FLEET_BUS_RECIPIENTS_FILE);
 const MAX_BODY = 4000;
 const MAX_WAIT_SECONDS = 60;
 
@@ -137,7 +167,7 @@ const STALE_MS = 15 * 60 * 1000; // 15 minutes — see design doc for why
 
 function touchLastSeen(machine, session) {
   if (!machine || !session) return;
-  lastSeen.set(`${machine}/${session}`, Date.now());
+  lastSeen.set(sessionKey(machine, session), Date.now());
 }
 
 function currentHolder(role) {
@@ -153,7 +183,7 @@ function roleHistory(role, limit = 6) {
 }
 
 function liveness(machine, session) {
-  const seenAt = lastSeen.get(`${machine}/${session}`);
+  const seenAt = lastSeen.get(sessionKey(machine, session));
   if (!seenAt) return { status: 'stale', last_seen_at: null, seconds_since: null };
   const secondsSince = Math.round((Date.now() - seenAt) / 1000);
   return {
@@ -174,6 +204,15 @@ function tokenOk(req) {
   return timingSafeEqual(req.headers['x-fleet-token'] || '', TOKEN);
 }
 
+function recipientOk(req, machine, session) {
+  const expected = recipientTokens.get(sessionKey(machine, session));
+  return Boolean(expected && timingSafeEqual(req.headers['x-fleet-recipient-token'] || '', expected));
+}
+
+function recipientDenied(res) {
+  return json(res, 403, { error: 'a valid recipient token is required for the addressed session' });
+}
+
 function readJsonBody(req, cb) {
   let raw = '';
   let tooLarge = false;
@@ -183,8 +222,11 @@ function readJsonBody(req, cb) {
   });
   req.on('end', () => {
     if (tooLarge) return cb(new Error('body too large'));
-    try { cb(null, raw ? JSON.parse(raw) : {}); }
-    catch (e) { cb(new Error('invalid JSON')); }
+    let body;
+    try { body = raw ? JSON.parse(raw) : {}; }
+    catch { return cb(new Error('invalid JSON')); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return cb(new Error('expected a JSON object'));
+    cb(null, body);
   });
 }
 
@@ -251,8 +293,10 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/health') {
-    return json(res, 200, { ok: true, messages: messages.length, listeners: pollers.length });
+    return json(res, 200, { ok: true });
   }
+
+  if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
 
   if (req.method === 'GET' && url.pathname === '/sessions') {
     return json(res, 200, pollers.map(p => ({ machine: p.machine, session: p.session, since: p.since })));
@@ -265,7 +309,6 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/receipts') {
-    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     const msg = messages.find(m => m.id === Number(url.searchParams.get('id')));
     if (!msg) return json(res, 404, { error: 'message not found' });
     if (!msg.toSession || msg.to === 'human') {
@@ -275,25 +318,26 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/inbox') {
-    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     const machine = (url.searchParams.get('machine') || '').trim().toLowerCase();
     const session = url.searchParams.get('session');
     if (!machine || !session) return json(res, 400, { error: 'machine and session are required' });
+    if (!recipientOk(req, machine, session)) return recipientDenied(res);
     return json(res, 200, messages.filter(m => m.to === machine && m.toSession === session
       && receipts.has(m.id) && !receipts.get(m.id).acknowledged_at));
   }
 
   if (req.method === 'POST' && url.pathname === '/ack') {
-    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     return readJsonBody(req, (err, body) => {
       if (err || !body || !Number.isSafeInteger(body.id) || typeof body.machine !== 'string'
         || typeof body.session !== 'string' || typeof body.body !== 'string' || !body.body.trim()) {
         return json(res, 400, { error: 'id, machine, session and acknowledgment text are required' });
       }
       if (body.body.length > MAX_BODY) return json(res, 413, { error: 'acknowledgment text too long' });
+      const machine = body.machine.trim().toLowerCase();
+      if (!recipientOk(req, machine, body.session)) return recipientDenied(res);
       const msg = messages.find(m => m.id === body.id);
       if (!msg) return json(res, 404, { error: 'message not found' });
-      if (!msg.toSession || msg.to !== body.machine.trim().toLowerCase() || msg.toSession !== body.session) {
+      if (!msg.toSession || msg.to !== machine || msg.toSession !== body.session) {
         return json(res, 403, { error: 'acknowledgment must come from the addressed session' });
       }
       const receipt = receipts.get(msg.id);
@@ -308,8 +352,9 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && url.pathname === '/poll') {
     const machine = (url.searchParams.get('machine') || '').toLowerCase().trim();
-    const session = url.searchParams.get('session') || `anon-${Math.random().toString(36).slice(2, 8)}`;
-    if (!machine) return json(res, 400, { error: 'machine query param required' });
+    const session = url.searchParams.get('session');
+    if (!machine || !session) return json(res, 400, { error: 'machine and session are required' });
+    if (!recipientOk(req, machine, session)) return recipientDenied(res);
     const waitSeconds = Math.min(Math.max(parseInt(url.searchParams.get('waitSeconds'), 10) || 25, 1), MAX_WAIT_SECONDS);
 
     // Every poll — whether it resolves immediately or parks — is proof this
@@ -328,7 +373,6 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/role/claim') {
-    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     return readJsonBody(req, (err, body) => {
       if (err) return json(res, 400, { error: err.message });
       const role = String(body.role || '').trim();
@@ -337,7 +381,6 @@ const server = http.createServer((req, res) => {
       if (!role || !machine || !session) return json(res, 400, { error: 'role, machine, session are required' });
       const entry = { role, event: 'claim', machine, session, at: new Date().toISOString() };
       roleEvents.push(entry);
-      touchLastSeen(machine, session); // claiming counts as a check-in
       return json(res, 200, { role, holder: entry });
     });
   }
@@ -356,24 +399,23 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/role/retire') {
-    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     return readJsonBody(req, (err, body) => {
       if (err) return json(res, 400, { error: err.message });
       const role = String(body.role || '').trim();
-      const toMachine = String(body.to_machine || '').toLowerCase().trim();
+      const prev = currentHolder(role);
+      const toMachine = String(body.to_machine || '').toLowerCase().trim() || prev?.machine;
       const toSession = String(body.to_session || '').trim();
       const reason = String(body.reason || '').trim();
       if (!role || !toSession || !reason) return json(res, 400, { error: 'role, to_session, reason are required (to_machine optional)' });
+      if (!toMachine) return json(res, 400, { error: 'to_machine is required when a role has no prior holder' });
       const windowHours = Math.max(parseFloat(body.window_hours) || 6, 0.1);
 
       // Atomic: log the retire (if there was a previous holder) then the new
       // claim in the same tick, so a concurrent whois can never observe the
       // role with no current holder mid-handoff.
-      const prev = currentHolder(role);
       if (prev) roleEvents.push({ role, event: 'retire', machine: prev.machine, session: prev.session, at: new Date().toISOString(), reason });
-      const newHolder = { role, event: 'claim', machine: toMachine || null, session: toSession, at: new Date().toISOString() };
+      const newHolder = { role, event: 'claim', machine: toMachine, session: toSession, at: new Date().toISOString() };
       roleEvents.push(newHolder);
-      if (toMachine) touchLastSeen(toMachine, toSession);
 
       // Redirect notice: anyone who messaged the OLD holder recently was
       // presumably trying to reach this role, not that specific session id.
@@ -390,24 +432,24 @@ const server = http.createServer((req, res) => {
           if (m.toSession && m.toSession !== prev.session) continue;
           if (new Date(m.created).getTime() < cutoff) continue;
           if (!m.from || !m.fromSession) continue;
-          const key = `${m.from}/${m.fromSession}`;
+          const key = sessionKey(m.from, m.fromSession);
           if (seen.has(key)) continue;
           seen.add(key);
           const redirectMsg = {
             id: nextId++,
             created: new Date().toISOString(),
             to: m.from,
-            from: toMachine || (prev.machine || 'fleet-bus'),
+            from: toMachine,
             toSession: m.fromSession,
             fromSession: toSession,
             body: `orchestration handoff: role '${role}' handed off from ${(prev.machine || '?')}/${prev.session} `
-                + `to ${(toMachine || '?')}/${toSession} — reason: ${reason}. Address future messages there `
+                + `to ${toMachine}/${toSession} — reason: ${reason}. Address future messages there `
                 + `(--to-role ${role} or --to-session ${toSession}).`,
             delivered: false,
           };
           messages.push(redirectMsg);
           deliver(redirectMsg);
-          redirected.push(key);
+          redirected.push(`${m.from}/${m.fromSession}`);
         }
       }
 
@@ -416,19 +458,25 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/send') {
-    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     return readJsonBody(req, async (err, body) => {
       if (err || !body || typeof body !== 'object') {
         return json(res, 400, { error: err?.message || 'send requires a JSON object' });
       }
-      const to = String(body.to || '').toLowerCase().trim();
+      const role = String(body.to_role || '').trim();
+      if (role && (body.to || body.to_session)) {
+        return json(res, 400, { error: 'address a role or a machine/session' });
+      }
+      // Resolve the role in the same turn as enqueueing, including during retirement.
+      const holder = role ? currentHolder(role) : null;
+      if (role && !holder) return json(res, 404, { error: 'role has never been claimed' });
+      const to = holder?.machine || String(body.to || '').toLowerCase().trim();
+      const toSession = holder?.session || (body.to_session ? String(body.to_session) : null);
       const from = String(body.from || '').toLowerCase().trim();
       const text = String(body.body || '').trim();
       if (!to || !from || !text) return json(res, 400, { error: 'to, from, body are required' });
       if (text.length > MAX_BODY) return json(res, 413, { error: `body over ${MAX_BODY} chars` });
       try {
-        if (parseEnvelope(text) && (to === 'human' || typeof body.to_session !== 'string'
-          || !body.to_session.trim() || typeof body.from_session !== 'string' || !body.from_session.trim())) {
+        if (parseEnvelope(text) && (to === 'human' || !toSession?.trim() || (!holder && typeof body.to_session !== 'string') || typeof body.from_session !== 'string' || !body.from_session.trim())) {
           return json(res, 400, { error: 'handoff requires exact sender and recipient sessions' });
         }
       } catch (e) {
@@ -439,7 +487,7 @@ const server = http.createServer((req, res) => {
         id: nextId++,
         created: new Date().toISOString(),
         to, from,
-        toSession: body.to_session ? String(body.to_session) : null,
+        toSession,
         fromSession: body.from_session ? String(body.from_session) : null,
         body: text,
         delivered: false,
@@ -462,7 +510,8 @@ const server = http.createServer((req, res) => {
       }
 
       const delivered = deliver(msg);
-      return json(res, 200, { id: msg.id, delivered_live: delivered, queued: !delivered });
+      const route = holder ? { holder, liveness: liveness(to, toSession) } : {};
+      return json(res, 200, { id: msg.id, delivered_live: delivered, queued: !delivered, ...route });
     });
   }
 
@@ -474,6 +523,7 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, process.env.FLEET_BUS_HOST || undefined, () => {
-  console.log(`[fleet-bus] listening on :${server.address().port}${TOKEN ? ' (token required for /send)' : ' (no auth — set FLEET_BUS_TOKEN to require one)'}`);
+server.listen(PORT, HOST, () => {
+  if (!recipientTokens.size) console.warn('[fleet-bus] no recipients configured; poll, inbox and ack are disabled');
+  console.log(`[fleet-bus] listening on :${server.address().port} (${HOST})`);
 });

@@ -21,7 +21,7 @@ Telegram allows only one `getUpdates` long-poller per bot token. If you're alrea
    ```
 3. Copy `machines.example.json` → `machines.json` and edit with your Tailscale IPs / SSH users. The key names must match `hostname -s | tr '[:upper:]' '[:lower:]'` on each box (that's what turn-guard embeds in `#machine=` tags).
 4. Run `./install.sh`. On macOS it installs a `com.claudefleet.bot` launchd agent that runs `bot.mjs` with `KeepAlive=true`.
-5. **Optional, for bus-aware routing + `/sessions` + `/msg`:** set `FLEET_BUS_URL` (default `http://localhost:4100`) and `FLEET_BUS_TOKEN` if your [session bus server](../../docs/16-session-bus.md) requires one. Without these, fleet-bot still works exactly as before — turn-guard buttons and SSH-only reply routing.
+5. **Optional, for bus-aware routing + `/sessions` + `/msg`:** set `FLEET_BUS_URL` (default `http://127.0.0.1:4100`) and `FLEET_BUS_TOKEN` if your [session bus server](../../docs/16-session-bus.md) requires one. Without these, fleet-bot still works exactly as before — turn-guard buttons and SSH-only reply routing.
 
 ## Verify
 

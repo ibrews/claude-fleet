@@ -18,8 +18,9 @@
 //   node fleet-bus-client.js whois build-orchestrator
 //
 // Config (env vars, same names used across claude-fleet):
-//   FLEET_BUS_URL      Base URL of fleet-bus-server.js (default http://localhost:4100)
-//   FLEET_BUS_TOKEN     Only needed if the server was started with one set
+//   FLEET_BUS_URL      Base URL of fleet-bus-server.js (default http://127.0.0.1:4100)
+//   FLEET_BUS_TOKEN     Shared access token when configured on the server
+//   FLEET_BUS_RECIPIENT_TOKEN  Private token for poll, listen, inbox and ack
 //   FLEET_MACHINE_NAME  Your machine's name (default: hostname, lowercased) — same var
 //                        used by the inbox scripts, see docs/07-hooks.md
 //
@@ -29,30 +30,38 @@
 // so each becomes a Monitor notification. Idle listening costs zero tokens.
 
 const http = require('http');
+const https = require('https');
 const os = require('os');
 const { URL } = require('url');
-const { makeEnvelope, verifyHandoff } = require('./fleet-handoff');
+const { makeEnvelope, verifyHandoff, verifySource } = require('./fleet-handoff');
 
-const BASE = process.env.FLEET_BUS_URL || 'http://localhost:4100';
+const BASE = process.env.FLEET_BUS_URL || 'http://127.0.0.1:4100';
 const TOKEN = process.env.FLEET_BUS_TOKEN || '';
+const RECIPIENT_TOKEN = process.env.FLEET_BUS_RECIPIENT_TOKEN || '';
 
 function myMachine() {
   return (process.env.FLEET_MACHINE_NAME || os.hostname().split('.')[0]).toLowerCase();
 }
 
-function request(method, path, { body, token } = {}) {
+function request(method, path, { body, recipient } = {}) {
   return new Promise((resolve, reject) => {
     const url = new URL(path, BASE);
     const data = body ? JSON.stringify(body) : null;
     const headers = { 'Content-Type': 'application/json' };
-    if (token) headers['X-Fleet-Token'] = TOKEN;
-    const req = http.request(url, { method, headers, timeout: 40000 }, res => {
+    if (TOKEN) headers['X-Fleet-Token'] = TOKEN;
+    if (recipient && RECIPIENT_TOKEN) headers['X-Fleet-Recipient-Token'] = RECIPIENT_TOKEN;
+    const transport = url.protocol === 'https:' ? https : http;
+    const req = transport.request(url, { method, headers, timeout: 65000 }, res => {
       let raw = '';
       res.on('data', c => raw += c);
       res.on('end', () => {
         let parsed;
         try { parsed = JSON.parse(raw); } catch (e) { return reject(new Error(`bad response from ${BASE}: ${raw.slice(0, 200)}`)); }
-        if (res.statusCode >= 400) return reject(new Error(parsed.error || `HTTP ${res.statusCode}`));
+        if (res.statusCode >= 400) {
+          const error = new Error(parsed.error || `HTTP ${res.statusCode}`);
+          error.statusCode = res.statusCode;
+          return reject(error);
+        }
         resolve(parsed);
       });
     });
@@ -84,48 +93,21 @@ async function cmdSend(flags) {
     process.exit(1);
   }
 
-  let to = flags.to;
-  let toSession = flags['to-session'];
-
-  if (flags['to-role']) {
-    const who = await request('GET', `/role/whois?role=${encodeURIComponent(flags['to-role'])}`);
-    if (!who.holder) {
-      console.error(`[fleet-bus] role '${flags['to-role']}' has never been claimed — no holder to send to. `
-        + `Claim it first (claim-role) or use --to/--to-session directly.`);
-      process.exit(1);
-    }
-    // Defensive: `machine` can be missing if the holder was claimed/retired
-    // without --to-machine — guard with `|| '?'` everywhere it's displayed
-    // rather than letting a template literal silently print "undefined" or,
-    // worse, a caller later calling a method on it throw. Mirrors the fix
-    // for the internal Python client's `TypeError` on a None `machine` field
-    // (found verifying role handoff from Fort, 2026-07-16).
-    to = who.holder.machine;
-    toSession = who.holder.session;
-    if (who.liveness && who.liveness.status !== 'live') {
-      const seen = who.liveness.last_seen_at || 'never';
-      console.error(`[fleet-bus] UNCERTAIN DELIVERY: role '${flags['to-role']}' has no confirmed-live holder `
-        + `(last claimed by ${to || '?'}/${toSession} at ${who.holder.at}, last seen ${who.liveness.status} @ ${seen}) `
-        + `— sending anyway to last-known holder.`);
-    }
-    if (!to) {
-      console.error(`[fleet-bus] role '${flags['to-role']}' holder ${toSession} has no recorded machine — `
-        + `pass --to-machine at claim time, or use --to/--to-session directly this once.`);
-      process.exit(1);
-    }
-  }
-
-  if (flags.handoff && (!flags.session?.trim() || !toSession?.trim())) {
-    throw new Error('handoff requires --session and an exact recipient session');
+  const role = flags['to-role'];
+  if (role && (flags.to || flags['to-session'])) throw new Error('use --to-role or --to/--to-session');
+  if (flags.handoff && (!flags.session?.trim() || (!role && !flags['to-session']?.trim()))) {
+    throw new Error('handoff requires --session and an exact recipient session or role');
   }
   const out = await request('POST', '/send', {
-    token: true,
     body: {
-      to, from: myMachine(),
-      to_session: toSession, from_session: flags.session,
+      to: flags.to, to_role: role, from: myMachine(),
+      to_session: flags['to-session'], from_session: flags.session,
       body: flags.handoff ? makeEnvelope(flags.handoff, flags.repo) : flags.body,
     },
   });
+  if (out.holder && out.liveness?.status !== 'live') {
+    console.error(`[fleet-bus] UNCERTAIN DELIVERY: role '${role}' last checked in as ${out.holder.machine}/${out.holder.session} at ${out.liveness?.last_seen_at || 'unknown time'}.`);
+  }
   console.log(`#${out.id} ${out.delivered_live ? 'delivered live' : 'queued (no live listener — delivers on next listen)'}`);
 }
 
@@ -135,7 +117,7 @@ async function cmdClaimRole(role, flags) {
     process.exit(1);
   }
   const machine = myMachine();
-  const out = await request('POST', '/role/claim', { token: true, body: { role, machine, session: flags.session } });
+  const out = await request('POST', '/role/claim', { body: { role, machine, session: flags.session } });
   console.log(`claimed '${role}' for ${machine}/${flags.session} at ${out.holder.at}`);
 }
 
@@ -166,7 +148,6 @@ async function cmdRetireRole(role, flags) {
     process.exit(1);
   }
   const out = await request('POST', '/role/retire', {
-    token: true,
     body: {
       role, to_session: flags.to, to_machine: flags['to-machine'],
       reason: flags.reason, window_hours: flags['window-hours'] ? parseFloat(flags['window-hours']) : undefined,
@@ -174,8 +155,6 @@ async function cmdRetireRole(role, flags) {
   });
   const prev = out.previous_holder;
   const newHolder = out.new_holder || {};
-  // Same defensive `|| '?'` guard as cmdSend's --to-role path — a prior
-  // holder claimed without --to-machine has a null `machine` field.
   const prevStr = prev ? `${prev.machine || '?'}/${prev.session}` : '(no prior holder)';
   console.log(`retired '${role}': ${prevStr} -> ${newHolder.machine || flags['to-machine'] || '?'}/${newHolder.session}  reason: ${flags.reason}`);
   const redirected = out.redirected || [];
@@ -190,9 +169,12 @@ async function cmdListen(flags) {
   const machine = myMachine();
   for (;;) {
     try {
-      const msgs = await request('GET', `/poll?machine=${encodeURIComponent(machine)}&session=${encodeURIComponent(flags.session)}&waitSeconds=25`);
+      const msgs = await request('GET', `/poll?machine=${encodeURIComponent(machine)}&session=${encodeURIComponent(flags.session)}&waitSeconds=25`, { recipient: true });
       for (const m of msgs) console.log(frame(m));
     } catch (e) {
+      if (e.statusCode === 401 || e.statusCode === 403) {
+        throw new Error(`can't listen as ${machine}/${flags.session}: ${e.message}. Check FLEET_BUS_TOKEN and FLEET_BUS_RECIPIENT_TOKEN.`);
+      }
       console.error(`[fleet-bus] poll error (${e.message}), retrying in 5s`);
       await new Promise(r => setTimeout(r, 5000));
     }
@@ -213,8 +195,9 @@ async function cmdHistory(flags) {
 }
 
 async function coordinationCommand(cmd, ref, flags) {
-  if (cmd === 'handoff-show') {
-    process.stdout.write(verifyHandoff(ref, flags.repo, flags.sha256));
+  if (cmd === 'handoff-show' || cmd === 'handoff-source') {
+    const read = cmd === 'handoff-show' ? verifyHandoff : verifySource;
+    process.stdout.write(read(ref, flags.repo, flags.sha256));
     return;
   }
 
@@ -224,20 +207,20 @@ async function coordinationCommand(cmd, ref, flags) {
     const query = new URLSearchParams({
       machine: myMachine(), session: flags.session, waitSeconds: flags.wait || '1',
     });
-    result = await request('GET', `/${cmd}?${query}`, { token: true });
+    result = await request('GET', `/${cmd}?${query}`, { recipient: true });
   } else if (cmd === 'ack') {
     result = await request('POST', '/ack', {
-      token: true,
+      recipient: true,
       body: { id: Number(flags.id), machine: myMachine(), session: flags.session, body: flags.body },
     });
   } else {
-    result = await request('GET', '/receipts?id=' + encodeURIComponent(flags.id), { token: true });
+    result = await request('GET', '/receipts?id=' + encodeURIComponent(flags.id));
   }
   console.log(JSON.stringify(result, null, 2));
 }
 
-const POSITIONAL_COMMANDS = new Set(['claim-role', 'whois', 'retire-role', 'handoff-show']);
-const COORDINATION_COMMANDS = new Set(['poll', 'inbox', 'ack', 'receipts', 'handoff-show']);
+const POSITIONAL_COMMANDS = new Set(['claim-role', 'whois', 'retire-role', 'handoff-show', 'handoff-source']);
+const COORDINATION_COMMANDS = new Set(['poll', 'inbox', 'ack', 'receipts', 'handoff-show', 'handoff-source']);
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -260,7 +243,7 @@ async function main() {
     else if (cmd === 'retire-role') await cmdRetireRole(role, flags);
     else if (COORDINATION_COMMANDS.has(cmd)) await coordinationCommand(cmd, role, flags);
     else {
-      console.error('Usage: fleet-bus-client.js <send|listen|sessions|history|claim-role|whois|retire-role|poll|inbox|ack|receipts|handoff-show> [flags]');
+      console.error('Usage: fleet-bus-client.js <send|listen|sessions|history|claim-role|whois|retire-role|poll|inbox|ack|receipts|handoff-show|handoff-source> [flags]');
       process.exit(1);
     }
   } catch (e) {

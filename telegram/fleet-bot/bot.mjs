@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
+import https from 'node:https';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -60,7 +61,7 @@ if (!fs.existsSync(MACHINES_FILE)) {
 }
 const MACHINES = JSON.parse(fs.readFileSync(MACHINES_FILE, 'utf8'));
 
-const FCC_URL = process.env.FLEET_BUS_URL || 'http://localhost:4100';
+const FCC_URL = process.env.FLEET_BUS_URL || 'http://127.0.0.1:4100';
 const FCC_TOKEN = process.env.FLEET_BUS_TOKEN || '';
 
 // ---------- fleet session bus helpers (optional — see header comment) ----------
@@ -69,8 +70,11 @@ function busApi(method, urlPath, body) {
     return new Promise((resolve, reject) => {
         const data = body ? JSON.stringify(body) : null;
         const headers = { 'Content-Type': 'application/json' };
-        if (data) headers['X-Fleet-Token'] = FCC_TOKEN;
-        const req = http.request(FCC_URL + urlPath, { method, headers, timeout: 8000 }, (res) => {
+        if (FCC_TOKEN) headers['X-Fleet-Token'] = FCC_TOKEN;
+        const url = new URL(FCC_URL);
+        url.pathname = url.pathname.replace(/\/$/, '') + urlPath;
+        const transport = url.protocol === 'https:' ? https : http;
+        const req = transport.request(url, { method, headers, timeout: 8000 }, (res) => {
             let raw = '';
             res.on('data', c => raw += c);
             res.on('end', () => {

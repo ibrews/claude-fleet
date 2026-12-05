@@ -38,23 +38,21 @@ Delivery is long-poll, not WebSocket, on purpose — see [Why long-poll, not Web
 On any always-on machine:
 
 ```bash
-FLEET_BUS_HOST=127.0.0.1 node scripts/fleet-bus-server.js --port=4100
-# For remote hosts, set FLEET_BUS_HOST to the server's private-network address.
+export FLEET_BUS_RECIPIENTS_FILE=/path/to/recipients.json
+node scripts/fleet-bus-server.js --port=4100
 ```
 
 Keep it running the same way you'd keep any small service alive — a LaunchAgent (macOS), a systemd unit (Linux), or Task Scheduler (Windows). It's stateless and cheap; a restart just clears the ephemeral message queue.
 
-Set `FLEET_BUS_TOKEN` in the server and client environments to require a matching `X-Fleet-Token` on writes, receipt queries, and acknowledgment recovery. The original poll, history, session, and health endpoints remain readable by any client that can reach the service. Session IDs are caller-supplied labels and the token is shared, so the bus trusts clients on its network to use their own identity. Keep the port on loopback or restrict it to trusted peers on a private network. The listener address is unrestricted when `FLEET_BUS_HOST` is omitted.
+Fleet binds to `127.0.0.1` by default. For remote hosts, bind to the server's Tailscale address with `FLEET_BUS_HOST` and set a strong shared `FLEET_BUS_TOKEN`. Use Tailscale or place the server behind an HTTPS proxy on a trusted network. The server requires the shared token on every bus route when it is configured. The unauthenticated `/health` response contains only `{"ok":true}`.
 
-### 2. Point every machine at it
+### 2. Provision receiving sessions
 
-```bash
-export FLEET_BUS_URL=http://<server-tailscale-ip>:4100
-# and, if the server has a token:
-export FLEET_BUS_TOKEN=<the token>
-```
+Create a server-only JSON file with one object per receiving session. Each object has `machine`, `session`, and `token` string fields. Set the file owner and permissions so only the service account can read it (mode `0600` on Unix). Generate a different token for each pair with `openssl rand -hex 32`. Keep the recipient tokens distinct from the shared token, and restart the standalone server to load changes. The server starts without a registry for send-only use.
 
-Add both to your shell profile. `FLEET_MACHINE_NAME` (already used by the inbox scripts, see [docs/07-hooks.md](07-hooks.md)) is reused here too — the client identifies itself with it.
+Set `FLEET_BUS_URL=http://127.0.0.1:4100` for local clients or use the server's Tailscale URL. Set `FLEET_BUS_TOKEN` when the server requires it. Set `FLEET_MACHINE_NAME` to match the registry entry. Pass `FLEET_BUS_RECIPIENT_TOKEN` only to that session's client or trusted adapter. The CLI sends it as `X-Fleet-Recipient-Token` for `listen`, `poll`, `inbox`, and `ack`.
+
+**Upgrading from 1.9.0.** Upgrade the server and clients together. Provision tokens for existing listeners and update custom clients to send the shared header on reads and the recipient header on session-scoped calls. The shared token grants fleet-wide history, routing, and role management. Sender labels are caller-supplied. Give access only to peers you trust with that scope.
 
 ## Usage
 
@@ -70,7 +68,7 @@ node scripts/fleet-bus-client.js send --to beta --body "your build looks stale, 
 
 ### Be reachable — arm a listener
 
-This is the receive side, and it's meant to run under Claude Code's `Monitor` tool in **command mode**:
+Provision this machine and session using the setup above. Start the session with the matching `FLEET_MACHINE_NAME` and `FLEET_BUS_RECIPIENT_TOKEN` in its environment. In Claude Code, start the listener with the `Monitor` tool in **command mode**:
 
 ```
 Monitor({
@@ -99,9 +97,9 @@ Commit a UTF-8 JSON file at `fleet/handoffs/<name>.json` in a Git repo both sess
 {
   "goal": "Confirm the route change",
   "decisions": "Keep the existing fallback route",
-  "source": "dispatch.json at the same commit",
+  "source": "dispatch.json",
   "evidence": "Unit tests passed on the sender's checkout",
-  "next_check": "Read dispatch.json and confirm the fallback route"
+  "next_check": "Use handoff-source to confirm the fallback route in the committed dispatch.json"
 }
 ```
 
@@ -113,19 +111,21 @@ node scripts/fleet-bus-client.js send \
   --handoff "<full-commit-id>:fleet/handoffs/route.json" --repo /path/to/shared-repo
 ```
 
-From the receiver's environment, with `FLEET_MACHINE_NAME=beta`:
+From the receiver's environment, with `FLEET_MACHINE_NAME=beta` and the token for `beta/review`:
 
 ```sh
 node scripts/fleet-bus-client.js poll --session review
 node scripts/fleet-bus-client.js handoff-show "<ref-from-envelope>" \
   --sha256 "<sha256-from-envelope>" --repo /path/to/shared-repo
+node scripts/fleet-bus-client.js handoff-source "<ref-from-envelope>" \
+  --sha256 "<sha256-from-envelope>" --repo /path/to/shared-repo
 node scripts/fleet-bus-client.js ack --session review --id 1 \
   --body "Checked dispatch.json. The fallback route is P17."
 ```
 
-Use the actual message ID from `poll`. The sender can check the receipt with `node scripts/fleet-bus-client.js receipts --id 1`. The status moves from `queued` to `delivered` to `acknowledged`. The first accepted acknowledgment is retained if the receiver retries. Run `inbox --session review` to retrieve delivered messages that still need an acknowledgment. The receiving agent or its adapter decides when to acknowledge and what evidence to report.
+Use the actual message ID from `poll`. The sender can check the receipt with `node scripts/fleet-bus-client.js receipts --id 1`. The status moves from `queued` to `delivered` to `acknowledged`. The first accepted acknowledgment is retained if the receiver retries. Run `inbox --session review` to retrieve delivered messages that still need an acknowledgment. Delivery records the server handing the message to a listener. Acknowledgment records the statement submitted with the addressed session’s credential. The receiving agent or its adapter decides when to acknowledge and what evidence to report. Check that evidence separately when task completion matters.
 
-The bus sends the full commit ID, packet path, and SHA-256 as a text envelope. Fetch the commit before opening it on another machine. The bus keeps its queue and receipts in memory, so export any receipts you need to keep before restarting. The committed packet survives in Git.
+The bus sends the full commit ID, packet path, and SHA-256 as a text envelope. Fetch the commit before opening it on another machine. Use a repository-relative file path in `source`. The `handoff-source` command verifies the packet digest and reads that path from the same commit, up to 1 MiB, even when a checkout has local edits. The bus keeps its queue and receipts in memory, so export any receipts you need to keep before restarting. The committed packet survives in Git.
 
 For custom integrations, `GET /poll?machine=&session=&waitSeconds=` reads messages; `GET /inbox?machine=&session=` reads delivered, unacknowledged messages. Post `{id, machine, session, body}` to `/ack`, and query `GET /receipts?id=` for status and timestamps.
 
@@ -168,27 +168,29 @@ node scripts/fleet-bus-client.js retire-role build-orchestrator --to new-session
 
 - The **current holder** of a role is simply the most recent `claim` event for it — an append-only in-memory log, same last-write-wins shape as the rest of the bus (no separate "current state" to keep in sync).
 - **Liveness** is a 15-minute staleness window driven by `lastSeen`, a plain map updated on every `/poll` hit — i.e. traffic `listen`'s long-poll loop already generates. No separate heartbeat call, and it works identically for every OS the bus runs on, since it's server-side and derived from requests the client already makes.
-- `send --to-role` resolves the role to its current holder client-side (one `whois` call, then a normal send) rather than the server accepting a `to_role` field directly — this keeps the hot `/send` path, which every existing caller depends on staying unchanged, untouched.
-- If the resolved holder isn't confirmed live, `send --to-role` never silently reuses the ambiguous "queued" wording from plain sends — it prints an explicit `UNCERTAIN DELIVERY` line to stderr before sending to the last-known holder anyway, so the sender is told rather than left to infer.
-- `retire-role` is atomic: it logs the retire event for the old holder and the claim event for the new one before returning, so a concurrent `whois` can never observe the role with no current holder mid-handoff. It also scans the in-memory message log for anyone who messaged the old holder within the last few hours (`--window-hours`, default 6) and sends each of them a redirect notice pointing at the new holder.
+- The server resolves `send --to-role` and queues its message in the same step. If the holder is stale, the CLI reports `UNCERTAIN DELIVERY`.
+- `retire-role` registers the successor atomically. Omit `--to-machine` to keep the current holder's machine. Supply it to initialize a role or move it to another host. The server sends recent senders a notice about the new address (`--window-hours`, default 6). Messages already addressed to a session keep their original destination.
 - Like everything else in this server, roles are **in-memory only** — a restart clears them along with the message queue. There's no durable-store expectation here (unlike the internal, SQLite-backed system this was ported from — see below); if you need role assignments to survive a restart, that's a good candidate for the same kind of durable layer you'd add for anything else in this file.
-
-**Defensive note ported along with the concept:** a role's `machine` field can be `null` if it was claimed via `retire-role` without `--to-machine`. The client guards every place it displays or reasons about that field with `|| '?'` rather than letting a bare template literal quietly print `undefined`, or a later `.toLowerCase()`-style call throw — this mirrors a real `TypeError` the internal Python client hit on exactly that null-field case, found while verifying the same concept there.
 
 This is a from-scratch reimplementation against this repo's in-memory architecture, not a port of the internal server's code — the internal version persists role events to SQLite (so they survive a restart) and needed a separate filtered-messages endpoint for the retire handler to call over HTTP; here the retire handler runs in the same process that already holds the message array, so it just reads it directly.
 
 ## API Reference
 
+All routes except `GET /health` require `X-Fleet-Token` when the server configures a shared token. Session-scoped routes also require the recipient header as indicated below.
+
 | Method | Path | Purpose |
 |--------|------|---------|
-| `POST` | `/send` | `{to, from, to_session?, from_session?, body}` (≤4000 chars) — token-gated if `FLEET_BUS_TOKEN` is set |
-| `GET` | `/poll` | `?machine=&session=&waitSeconds=` — long-poll receive, used by `listen` |
+| `POST` | `/send` | `{to, from, to_session?, from_session?, body}` (≤4000 chars); `to_role` can replace `to` and `to_session` |
+| `GET` | `/poll` | `?machine=&session=&waitSeconds=` — long-poll receive. Requires `X-Fleet-Recipient-Token`. |
+| `GET` | `/inbox` | `?machine=&session=` — delivered messages awaiting acknowledgment. Requires `X-Fleet-Recipient-Token`. |
+| `POST` | `/ack` | `{id, machine, session, body}` — acknowledge delivery. Requires `X-Fleet-Recipient-Token`. |
+| `GET` | `/receipts` | `?id=` — view the message status, timestamps, and acknowledgment. |
 | `GET` | `/sessions` | Currently-listening sessions, fleet-wide |
 | `GET` | `/messages` | Last 50 messages, optional `?machine=` filter |
-| `GET` | `/health` | `{ok, messages, listeners}` |
-| `POST` | `/role/claim` | `{role, machine, session}` — register current holder, token-gated |
+| `GET` | `/health` | `{ok}` |
+| `POST` | `/role/claim` | `{role, machine, session}` — register current holder |
 | `GET` | `/role/whois` | `?role=` — current holder + liveness (`live`/`stale`) + recent history |
-| `POST` | `/role/retire` | `{role, to_machine?, to_session, reason, window_hours?}` — atomic handoff + redirect, token-gated |
+| `POST` | `/role/retire` | `{role, to_machine?, to_session, reason, window_hours?}` — atomic handoff + redirect |
 
 ## Gotcha: don't use Monitor's `ws:` mode
 
@@ -196,7 +198,7 @@ Claude Code's `Monitor` tool has a native WebSocket mode (`Monitor({ws: {url: ..
 
 ## Why long-poll, not WebSocket
 
-Beyond the Monitor gotcha above: long-polling over plain `http` needs nothing beyond what Node ships with, works through any proxy or firewall that already lets HTTP through, and the client/server are each under 200 lines. A `ws`-based version would need a dependency this repo otherwise has zero of (see `package.json`), for a latency difference (sub-second either way) nobody doing session coordination will notice.
+Beyond the Monitor gotcha above: long-polling over plain `http` needs nothing beyond what Node ships with, works through any proxy or firewall that already lets HTTP through, and uses only built-in Node modules. A `ws`-based version would need a dependency this repo otherwise has zero of (see `package.json`), for a latency difference (sub-second either way) nobody doing session coordination will notice.
 
 ## Why not just use the Control Center?
 

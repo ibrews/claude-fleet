@@ -16,7 +16,7 @@ npm run demo:handoff
 
 The demo starts a loopback bus, commits a sample handoff in a temporary Git repo, sends it, and checks the receipt before and after acknowledgment. Follow the [five-minute walkthrough](docs/17-handoff-demo.md) or [watch the Codex demo](https://github.com/ibrews/claude-fleet/releases/tag/v1.9.0).
 
-For the same demo with a signed-in Codex CLI as the receiving agent, run `npm run demo:handoff -- --codex` on macOS or Linux. The adapter asks Codex to read the named source and verifies the returned evidence before recording its acknowledgment. The default run uses a scripted receiver and needs no model account.
+For the same demo with a signed-in Codex CLI as the receiving agent, run `npm run demo:handoff -- --codex` on macOS or Linux. The adapter asks Codex to read the pinned source and verifies the returned evidence before recording its acknowledgment. The default run uses a scripted receiver and needs no model account.
 
 ## How a handoff works
 
@@ -37,8 +37,8 @@ sequenceDiagram
 
 - **Address the work.** Route messages to a machine and session, or resolve a role to its current holder.
 - **Pin the context.** The receiver reads the exact packet the sender committed. Give both agents Git access to that commit and keep referenced source available.
-- **Check the acknowledgment.** A delivery receipt means the bus returned the message to a listener. An explicit acknowledgment records the receiving session's response, which can include evidence. Task completion is a separate claim.
-- **Host it yourself.** Run the bus on loopback or on a trusted private network. Git preserves the committed packet. The public bus keeps delivery receipts, acknowledgments, and its queue in memory.
+- **Check the acknowledgment.** A delivery receipt means the bus returned the message to a listener. An explicit acknowledgment records a response submitted with the receiving session’s credential and can include evidence. Task completion is a separate claim.
+- **Host it yourself.** The bus starts on loopback. For a private-network setup, configure shared access and [provision receiving sessions](docs/16-session-bus.md#setup). Git preserves the committed packet. The public bus keeps delivery receipts, acknowledgments, and its queue in memory.
 
 Start with the [Session Bus setup and API](docs/16-session-bus.md), or see the [original Claude Fleet multi-machine setup](#quick-start) further down.
 
@@ -254,7 +254,7 @@ git add inbox/ && git commit -m "test: ping beta" && git push
 2. **Send a task with the fleet dispatch script** — `node scripts/fleet-task.js beta "Summarize today's git log in ~/knowledge" --tools Read,Bash` — results stream back to your terminal in real time.
 3. **Run `session-board.sh board`** — prints a table of all active sessions across your fleet, their status, what each one is doing, and when they last heartbeated. Any session stale for 15+ minutes is flagged.
 4. **Open the Fleet Commander game** (`docs/fleet-commander.html` locally or the [GitHub Pages link](https://ibrews.github.io/claude-fleet/docs/fleet-commander.html)) — an interactive browser game that teaches the full architecture: name your machines, install the stack, and dispatch tasks via Inbox, Instant, or the real-time Bus while watching data pulses travel through the network.
-5. **Stand up the session bus and message a session live** — `node scripts/fleet-bus-server.js`, then arm a listener with `node scripts/fleet-bus-client.js listen --session test` on one machine and `node scripts/fleet-bus-client.js send --to <that machine> --body "hi"` from another. See [docs/16-session-bus.md](docs/16-session-bus.md).
+5. **Try the session bus** — run `npm run demo:handoff` for a local sender, receiver, and verified acknowledgment. To connect your own sessions, follow the [session bus setup](docs/16-session-bus.md#setup) to provision each listener and start the server.
 6. **Route a heavy task through Gemini** — set `GEMINI_API_KEY` in your shell, then ask Claude to summarize a large file using `GEMINI_API_KEY=$GEMINI_API_KEY gemini -p "summarize this: $(cat big-file.txt)" -y`. This offloads token cost from Claude to Gemini's 1M-context window.
 7. **Ask three models the same question at once** — `pip install 'litellm[proxy]'`, then follow [Fleet Hive](docs/18-fleet-hive.md) to stand up the gateway and run `python3 scripts/hive/hive.py swarm -m hive-fast,gemini-flash,nim-qwen3.5 "Explain the CAP theorem in one sentence."` — three different models answer in parallel, side by side.
 
