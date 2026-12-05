@@ -11,6 +11,7 @@
 //   --bare                     Skip hooks/skills for faster startup
 //   --timeout <seconds>        SSH timeout (default: 300)
 //   --bg                       Fire and forget (don't wait for result)
+//   --desktop                  Run locally, then open the session in Claude Desktop
 //
 // Machine configuration:
 //   Reads from ~/.claude-fleet/machines.json if it exists, otherwise uses
@@ -26,6 +27,7 @@
 // Examples:
 //   node fleet-task.js mybox "Find all TODO comments in the project"
 //   node fleet-task.js server "Summarize this file" --tools "Read,Glob" --json
+//   node fleet-task.js local "Summarize this project" --desktop
 
 const { spawn } = require('child_process');
 const path = require('path');
@@ -63,23 +65,15 @@ function loadMachines() {
   process.exit(1);
 }
 
-const MACHINES = loadMachines();
-
 function usage() {
   console.error('Usage: node fleet-task.js <machine> "<prompt>" [--tools T] [--json] [--model M] [--bare] [--timeout S] [--bg]');
-  console.error(`\nMachines: ${Object.keys(MACHINES).join(', ')}`);
+  console.error('       node fleet-task.js local "<prompt>" --desktop [--tools T] [--json] [--model M] [--bare] [--timeout S]');
   process.exit(1);
 }
 
 function parseArgs(argv) {
   const args = argv.slice(2);
   if (args.length < 2) usage();
-
-  const machine = args[0].toLowerCase();
-  if (!MACHINES[machine]) {
-    console.error(`Unknown machine: ${machine}\nAvailable: ${Object.keys(MACHINES).join(', ')}`);
-    process.exit(1);
-  }
 
   // Find the prompt (first non-flag arg after machine)
   let prompt = '';
@@ -90,8 +84,7 @@ function parseArgs(argv) {
   }
 
   const opts = {
-    machine: MACHINES[machine],
-    machineName: machine,
+    machineName: args[0].toLowerCase(),
     prompt,
     tools: '',
     json: false,
@@ -99,6 +92,7 @@ function parseArgs(argv) {
     bare: false,
     timeout: 300,
     bg: false,
+    desktop: false,
   };
 
   for (; i < args.length; i++) {
@@ -109,6 +103,7 @@ function parseArgs(argv) {
       case '--bare': opts.bare = true; break;
       case '--timeout': opts.timeout = parseInt(args[++i], 10); break;
       case '--bg': opts.bg = true; break;
+      case '--desktop': opts.desktop = true; break;
       default:
         if (!opts.prompt) opts.prompt = args[i];
         break;
@@ -160,8 +155,83 @@ function buildClaudeCmd(opts) {
   return cmd;
 }
 
+function runDesktop(opts) {
+  if (opts.machineName !== 'local' || opts.bg) {
+    console.error('[fleet-task] Use --desktop with the local target and without --bg.');
+    process.exitCode = 1;
+    return;
+  }
+  if (!process.stdin.isTTY || !process.stderr.isTTY) {
+    console.error('[fleet-task] Run --desktop from an interactive terminal on the Mac with Claude Desktop.');
+    process.exitCode = 1;
+    return;
+  }
+
+  const args = ['-p', '--autocompact', '150k', '--output-format', 'json'];
+  if (opts.tools) args.push('--allowedTools', opts.tools);
+  if (opts.model) args.push('--model', opts.model);
+  if (opts.bare) args.push('--bare');
+  args.push('--', opts.prompt);
+
+  const launch = spawn('claude', args, {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    timeout: opts.timeout * 1000,
+  });
+  let stdout = '';
+  launch.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
+  launch.on('error', (err) => {
+    console.error(`[fleet-task] Could not launch Claude: ${err.message}`);
+  });
+  launch.on('close', (code, signal) => {
+    if (code !== 0) {
+      if (stdout) (opts.json ? process.stdout : process.stderr).write(stdout);
+      console.error(`[fleet-task] Claude prompt failed (${signal || code || 'no exit status'}).`);
+      process.exitCode = code || 1;
+      return;
+    }
+
+    let result;
+    try {
+      result = JSON.parse(stdout);
+    } catch {
+      console.error('[fleet-task] Claude did not return a JSON result for Desktop handoff.');
+      process.exitCode = 1;
+      return;
+    }
+    if (opts.json) process.stdout.write(stdout);
+    if (result?.is_error || typeof result?.session_id !== 'string' || !result.session_id) {
+      console.error('[fleet-task] Claude did not return a resumable session.');
+      process.exitCode = 1;
+      return;
+    }
+    if (!opts.json && result.result) console.log(result.result);
+
+    // Claude needs a TTY, including when Fleet stdout is redirected for --json.
+    const desktop = spawn('claude', ['--desktop', '--resume', result.session_id], {
+      stdio: ['inherit', 2, 'inherit'],
+    });
+    desktop.on('error', (err) => {
+      console.error(`[fleet-task] Could not start Desktop handoff: ${err.message}`);
+    });
+    desktop.on('close', (desktopCode) => {
+      if (desktopCode === 0) return;
+      console.error(`[fleet-task] Session saved. Retry with: claude --desktop --resume ${result.session_id}`);
+      process.exitCode = desktopCode || 1;
+    });
+  });
+}
+
 function main() {
   const opts = parseArgs(process.argv);
+  if (opts.desktop) return runDesktop(opts);
+
+  const machines = loadMachines();
+  if (!Object.prototype.hasOwnProperty.call(machines, opts.machineName)) {
+    console.error(`Unknown machine: ${opts.machineName}\nAvailable: ${Object.keys(machines).join(', ')}`);
+    process.exitCode = 1;
+    return;
+  }
+  opts.machine = machines[opts.machineName];
   const claudeCmd = buildClaudeCmd(opts);
   const sshHost = opts.machine.host;
 

@@ -303,6 +303,17 @@ node scripts/fleet-task.js beta "Build the APK and upload it" --timeout 600 --bg
 node scripts/fleet-task.js beta "Review this PR" --model claude-sonnet-4-6
 ```
 
+From a terminal on the Mac where you're signed in to Claude Code, run a prompt
+in the current directory and open the resulting session in Claude Desktop:
+
+```bash
+node /path/to/claude-fleet/scripts/fleet-task.js local "Review this project" --desktop
+```
+
+This uses the local Claude CLI and requires an interactive terminal. After the
+first response, the new session appears in Claude Desktop. Omit `--bg` for this
+mode. The `local` target with `--desktop` needs no fleet machine configuration.
+
 **When to use this vs. the inbox system:**
 - **fleet-task.js**: Real-time results needed, task is self-contained, takes < 10 minutes
 - **Inbox/triggers**: Async is fine, task needs human review, long-running work
