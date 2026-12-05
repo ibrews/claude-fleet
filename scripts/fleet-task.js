@@ -65,15 +65,19 @@ function loadMachines() {
   process.exit(1);
 }
 
-function usage() {
-  console.error('Usage: node fleet-task.js <machine> "<prompt>" [--tools T] [--json] [--model M] [--bare] [--timeout S] [--bg]');
-  console.error('       node fleet-task.js local "<prompt>" --desktop [--tools T] [--json] [--model M] [--bare] [--timeout S]');
-  process.exit(1);
+function usage(output = process.stderr) {
+  output.write('Usage: fleet-task <machine> "<prompt>" [--tools T] [--json] [--model M] [--bare] [--timeout S] [--bg]\n');
+  output.write('       fleet-task local "<prompt>" --desktop [--tools T] [--json] [--model M] [--bare] [--timeout S]\n\n');
+  output.write('Desktop mode runs in the current directory and opens the session after Claude replies.\n');
+  output.write('Run it from an interactive terminal on the Mac where Claude Code is signed in.\n');
 }
 
 function parseArgs(argv) {
   const args = argv.slice(2);
-  if (args.length < 2) usage();
+  if (args.length < 2) {
+    usage();
+    process.exit(1);
+  }
 
   // Find the prompt (first non-flag arg after machine)
   let prompt = '';
@@ -110,7 +114,10 @@ function parseArgs(argv) {
     }
   }
 
-  if (!opts.prompt) usage();
+  if (!opts.prompt) {
+    usage();
+    process.exit(1);
+  }
   return opts;
 }
 
@@ -222,6 +229,10 @@ function runDesktop(opts) {
 }
 
 function main() {
+  if (process.argv.length === 3 && ['-h', '--help'].includes(process.argv[2])) {
+    usage(process.stdout);
+    return;
+  }
   const opts = parseArgs(process.argv);
   if (opts.desktop) return runDesktop(opts);
 
