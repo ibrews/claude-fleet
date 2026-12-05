@@ -1,36 +1,63 @@
-# Claude Fleet
+# Fleet
 
-Coordinate a fleet of computers each running [Claude Code](https://docs.anthropic.com/en/docs/claude-code), communicating asynchronously through git, with phone access to every session for human-in-the-loop control.
+Fleet is an open-source coordination bus for AI agents. Give a specific agent the context it needs to pick up a task, then see whether its session received it and whether the agent acknowledged it.
 
+Fleet started in April 2026 as Claude Fleet, a way to coordinate Claude Code sessions across multiple computers. The bus and handoff format work with any agent or adapter that can call the CLI or HTTP API.
+
+## Run the five-minute demo
+
+You need Git and Node.js 18 or later. The bus has zero npm dependencies.
+
+```sh
+git clone https://github.com/ibrews/claude-fleet.git
+cd claude-fleet
+npm run demo:handoff
 ```
-┌─────────────┐  ┌─────────────┐  ┌─────────────┐
-│    alpha    │  │     beta    │  │    gamma    │
-│   (macOS)   │  │  (Windows)  │  │   (Linux)   │
-│ Claude Code │  │ Claude Code │  │ Claude Code │
-└──────┬──────┘  └──────┬──────┘  └──────┬──────┘
-       │                │                │
-       └───── Tailscale VPN Mesh ────────┘
-                        │
-               ┌────────┴────────┐
-               │   Shared Git    │
-               │   Knowledge     │
-               │   Base Repo     │
-               │                 │
-               │   inbox/        │
-               │   ├─ alpha.md   │
-               │   ├─ beta.md    │
-               │   └─ gamma.md   │
-               └────────┬────────┘
-                        │
-               ┌────────┴────────┐
-               │    Telegram     │
-               │    Bot          │
-               │                 │
-               │  Notifications  │
-               └─────────────────┘
-                        │
-                     📱 You
+
+The demo starts a loopback bus, commits a sample handoff in a temporary Git repo, sends it, and checks the receipt before and after acknowledgment. Follow the [five-minute walkthrough](docs/17-handoff-demo.md) or [watch the Codex demo](https://github.com/ibrews/claude-fleet/releases/tag/v1.9.0).
+
+For the same demo with a signed-in Codex CLI as the receiving agent, run `npm run demo:handoff -- --codex` on macOS or Linux. The adapter asks Codex to read the named source and verifies the returned evidence before recording its acknowledgment. The default run uses a scripted receiver and needs no model account.
+
+## How a handoff works
+
+```mermaid
+sequenceDiagram
+    participant S as Sending agent
+    participant G as Shared Git repository
+    participant B as Fleet Bus
+    participant R as Receiving agent
+    S->>G: Commit goal, decisions, source, evidence, and next check
+    S->>B: Send commit, packet path, and SHA-256 to one session
+    R->>B: Poll addressed session
+    B-->>R: Return envelope and record delivery
+    R->>G: Read pinned packet and verify SHA-256
+    R->>B: Acknowledge message with a note or evidence
+    S->>B: Check the receipt
 ```
+
+- **Address the work.** Route messages to a machine and session, or resolve a role to its current holder.
+- **Pin the context.** The receiver reads the exact packet the sender committed. Give both agents Git access to that commit and keep referenced source available.
+- **Check the acknowledgment.** A delivery receipt means the bus returned the message to a listener. An explicit acknowledgment records the receiving session's response, which can include evidence. Task completion is a separate claim.
+- **Host it yourself.** Run the bus on loopback or on a trusted private network. Git preserves the committed packet. The public bus keeps delivery receipts, acknowledgments, and its queue in memory.
+
+Start with the [Session Bus setup and API](docs/16-session-bus.md), or see the [original Claude Fleet multi-machine setup](#quick-start) further down.
+
+## Where Fleet fits
+
+| Tool | What it gives you |
+| --- | --- |
+| **Fleet** | Addressed messages across independently run sessions, Git-pinned handoff context, and a receipt that distinguishes listener delivery from agent acknowledgment. |
+| [T3 Code](https://github.com/pingdotgg/t3code) | A shared interface to run and steer agents across providers and devices, including delegation between agents. |
+| [EOS](https://github.com/novaspivack/eos) | Git-native project state with work claims, specs, dependencies, and checks for stale evidence. |
+| [Claude Code cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) | Built-in messaging and replies between Claude Code sessions, including across Remote Control connections. |
+
+Fleet can sit alongside a session UI or project ledger. The common integration point is the receiving session's adapter.
+
+Fleet's coordination core is [MIT licensed](LICENSE) and open to self-host. Hands-on onboarding remains in [closed beta](https://alexcoulombepresents.com/lab/fleet).
+
+## Original Claude Fleet setup
+
+The rest of this README covers the original Git inbox, Claude Code hooks, Telegram bridge, and Fleet Control Center.
 
 ## Screenshots
 

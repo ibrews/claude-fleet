@@ -31,6 +31,7 @@
 const http = require('http');
 const os = require('os');
 const { URL } = require('url');
+const { makeEnvelope, verifyHandoff } = require('./fleet-handoff');
 
 const BASE = process.env.FLEET_BUS_URL || 'http://localhost:4100';
 const TOKEN = process.env.FLEET_BUS_TOKEN || '';
@@ -76,9 +77,10 @@ function frame(m) {
 }
 
 async function cmdSend(flags) {
-  if (!flags.body || (!flags.to && !flags['to-role'])) {
+  if (Boolean(flags.body) === Boolean(flags.handoff) || (!flags.to && !flags['to-role'])) {
     console.error('Usage: fleet-bus-client.js send --to <machine> --body "<text>" [--to-session <id>] [--session <my-id>]');
     console.error('   or: fleet-bus-client.js send --to-role <role> --body "<text>" [--session <my-id>]');
+    console.error('For a Git-pinned handoff, use --handoff <commit>:fleet/handoffs/<name>.json [--repo <path>] instead of --body.');
     process.exit(1);
   }
 
@@ -113,12 +115,15 @@ async function cmdSend(flags) {
     }
   }
 
+  if (flags.handoff && (!flags.session?.trim() || !toSession?.trim())) {
+    throw new Error('handoff requires --session and an exact recipient session');
+  }
   const out = await request('POST', '/send', {
     token: true,
     body: {
       to, from: myMachine(),
       to_session: toSession, from_session: flags.session,
-      body: flags.body,
+      body: flags.handoff ? makeEnvelope(flags.handoff, flags.repo) : flags.body,
     },
   });
   console.log(`#${out.id} ${out.delivered_live ? 'delivered live' : 'queued (no live listener — delivers on next listen)'}`);
@@ -207,17 +212,39 @@ async function cmdHistory(flags) {
   rows.forEach(m => console.log(`${m.delivered ? 'delivered' : 'queued  '}  ${frame(m)} -> ${m.to}${m.toSession ? '/' + m.toSession : ''}`));
 }
 
-const ROLE_COMMANDS = new Set(['claim-role', 'whois', 'retire-role']);
+async function coordinationCommand(cmd, ref, flags) {
+  if (cmd === 'handoff-show') {
+    process.stdout.write(verifyHandoff(ref, flags.repo, flags.sha256));
+    return;
+  }
+
+  let result;
+  if (cmd === 'poll' || cmd === 'inbox') {
+    if (!flags.session) throw new Error('--session is required');
+    const query = new URLSearchParams({
+      machine: myMachine(), session: flags.session, waitSeconds: flags.wait || '1',
+    });
+    result = await request('GET', `/${cmd}?${query}`, { token: true });
+  } else if (cmd === 'ack') {
+    result = await request('POST', '/ack', {
+      token: true,
+      body: { id: Number(flags.id), machine: myMachine(), session: flags.session, body: flags.body },
+    });
+  } else {
+    result = await request('GET', '/receipts?id=' + encodeURIComponent(flags.id), { token: true });
+  }
+  console.log(JSON.stringify(result, null, 2));
+}
+
+const POSITIONAL_COMMANDS = new Set(['claim-role', 'whois', 'retire-role', 'handoff-show']);
+const COORDINATION_COMMANDS = new Set(['poll', 'inbox', 'ack', 'receipts', 'handoff-show']);
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
 
-  // Role commands take a positional <role> as their first argument, e.g.
-  // `claim-role build-orchestrator --session my-id`. Every other command's
-  // args are flags only, so only peel off a positional for these three.
   let role;
   let flagArgs = rest;
-  if (ROLE_COMMANDS.has(cmd) && rest[0] && !rest[0].startsWith('--')) {
+  if (POSITIONAL_COMMANDS.has(cmd) && rest[0] && !rest[0].startsWith('--')) {
     role = rest[0];
     flagArgs = rest.slice(1);
   }
@@ -231,8 +258,9 @@ async function main() {
     else if (cmd === 'claim-role') await cmdClaimRole(role, flags);
     else if (cmd === 'whois') await cmdWhois(role);
     else if (cmd === 'retire-role') await cmdRetireRole(role, flags);
+    else if (COORDINATION_COMMANDS.has(cmd)) await coordinationCommand(cmd, role, flags);
     else {
-      console.error('Usage: fleet-bus-client.js <send|listen|sessions|history|claim-role|whois|retire-role> [flags]');
+      console.error('Usage: fleet-bus-client.js <send|listen|sessions|history|claim-role|whois|retire-role|poll|inbox|ack|receipts|handoff-show> [flags]');
       process.exit(1);
     }
   } catch (e) {

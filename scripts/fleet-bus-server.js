@@ -28,9 +28,8 @@
 //
 // Auth (optional): set FLEET_BUS_TOKEN to require senders to pass a
 // matching X-Fleet-Token header. Unset by default — same trust model as the
-// rest of claude-fleet, which assumes a private Tailscale mesh. Reads (poll,
-// sessions, health) are never gated, since a listener has nothing to hide by
-// announcing it's listening.
+// rest of claude-fleet, which assumes a private Tailscale mesh. The token
+// also gates acknowledgment and receipt APIs. Legacy reads remain open.
 //
 // Roles — durable ownership for a recurring job (e.g. "build-orchestrator"),
 // so a free-text session slug can't silently collide the way two sessions
@@ -55,6 +54,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { parseEnvelope } = require('./fleet-handoff');
 
 const PORT = parseInt(process.env.PORT || process.argv.find(a => a.startsWith('--port='))?.split('=')[1] || '4100', 10);
 const TOKEN = process.env.FLEET_BUS_TOKEN || '';
@@ -117,6 +117,7 @@ function escHtml(s) {
 // In-memory only — see header comment. { id, created, from, fromSession, to, toSession, body, delivered }
 let nextId = 1;
 const messages = [];
+const receipts = new Map();
 // pollers waiting on a poll: [{ machine, session, res, timer }]
 let pollers = [];
 
@@ -202,20 +203,38 @@ function resolvePoller(p, msgs) {
   } catch (e) { /* client already gone */ }
 }
 
-function deliver(msg) {
-  let delivered = false;
-  for (const p of pollers.filter(p => matches(p, msg))) {
-    resolvePoller(p, [msg]);
-    delivered = true;
+function recordDelivery(msg) {
+  msg.delivered = true;
+  // Explicit acknowledgment is available for messages addressed to one session.
+  if (msg.toSession && !receipts.has(msg.id)) {
+    receipts.set(msg.id, { delivered_at: new Date().toISOString(), acknowledged_at: null, ack_body: null });
   }
-  msg.delivered = delivered;
-  return delivered;
+}
+
+function deliver(msg) {
+  const matching = pollers.filter(p => matches(p, msg) && !p.res.destroyed);
+  for (const p of msg.toSession ? matching.slice(0, 1) : matching) {
+    resolvePoller(p, [msg]);
+    recordDelivery(msg);
+  }
+  return msg.delivered;
 }
 
 function backlogFor(machine, session) {
-  const undelivered = messages.filter(m => m.to === machine && !m.delivered && (!m.toSession || m.toSession === session));
-  undelivered.forEach(m => { m.delivered = true; });
+  const undelivered = messages.filter(m => !m.delivered && matches({ machine, session }, m));
+  undelivered.forEach(recordDelivery);
   return undelivered;
+}
+
+function receiptFor(msg) {
+  const receipt = receipts.get(msg.id);
+  const status = receipt?.acknowledged_at ? 'acknowledged' : msg.delivered ? 'delivered' : 'queued';
+  return {
+    id: msg.id, machine: msg.to, session: msg.toSession, status,
+    delivered_at: receipt?.delivered_at ?? null,
+    acknowledged_at: receipt?.acknowledged_at ?? null,
+    ack_body: receipt?.ack_body ?? null,
+  };
 }
 
 function json(res, status, obj) {
@@ -224,7 +243,12 @@ function json(res, status, obj) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    return json(res, 400, { error: 'invalid request URL' });
+  }
 
   if (req.method === 'GET' && url.pathname === '/health') {
     return json(res, 200, { ok: true, messages: messages.length, listeners: pollers.length });
@@ -238,6 +262,48 @@ const server = http.createServer((req, res) => {
     const machine = (url.searchParams.get('machine') || '').toLowerCase().trim();
     const rows = machine ? messages.filter(m => m.to === machine) : messages;
     return json(res, 200, rows.slice(-50));
+  }
+
+  if (req.method === 'GET' && url.pathname === '/receipts') {
+    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
+    const msg = messages.find(m => m.id === Number(url.searchParams.get('id')));
+    if (!msg) return json(res, 404, { error: 'message not found' });
+    if (!msg.toSession || msg.to === 'human') {
+      return json(res, 409, { error: 'receipts require a message addressed to one agent session' });
+    }
+    return json(res, 200, receiptFor(msg));
+  }
+
+  if (req.method === 'GET' && url.pathname === '/inbox') {
+    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
+    const machine = (url.searchParams.get('machine') || '').trim().toLowerCase();
+    const session = url.searchParams.get('session');
+    if (!machine || !session) return json(res, 400, { error: 'machine and session are required' });
+    return json(res, 200, messages.filter(m => m.to === machine && m.toSession === session
+      && receipts.has(m.id) && !receipts.get(m.id).acknowledged_at));
+  }
+
+  if (req.method === 'POST' && url.pathname === '/ack') {
+    if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
+    return readJsonBody(req, (err, body) => {
+      if (err || !body || !Number.isSafeInteger(body.id) || typeof body.machine !== 'string'
+        || typeof body.session !== 'string' || typeof body.body !== 'string' || !body.body.trim()) {
+        return json(res, 400, { error: 'id, machine, session and acknowledgment text are required' });
+      }
+      if (body.body.length > MAX_BODY) return json(res, 413, { error: 'acknowledgment text too long' });
+      const msg = messages.find(m => m.id === body.id);
+      if (!msg) return json(res, 404, { error: 'message not found' });
+      if (!msg.toSession || msg.to !== body.machine.trim().toLowerCase() || msg.toSession !== body.session) {
+        return json(res, 403, { error: 'acknowledgment must come from the addressed session' });
+      }
+      const receipt = receipts.get(msg.id);
+      if (!receipt) return json(res, 409, { error: 'message has not been delivered' });
+      if (!receipt.acknowledged_at) {
+        receipt.acknowledged_at = new Date().toISOString();
+        receipt.ack_body = body.body.trim();
+      }
+      return json(res, 200, receiptFor(msg));
+    });
   }
 
   if (req.method === 'GET' && url.pathname === '/poll') {
@@ -257,7 +323,7 @@ const server = http.createServer((req, res) => {
     const p = { machine, session, res, since: new Date().toISOString(), timer: null };
     pollers.push(p);
     p.timer = setTimeout(() => resolvePoller(p, []), waitSeconds * 1000);
-    req.on('close', () => { clearTimeout(p.timer); pollers = pollers.filter(x => x !== p); });
+    res.on('close', () => { clearTimeout(p.timer); pollers = pollers.filter(x => x !== p); });
     return;
   }
 
@@ -352,12 +418,22 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST' && url.pathname === '/send') {
     if (!tokenOk(req)) return json(res, 401, { error: 'missing or invalid X-Fleet-Token' });
     return readJsonBody(req, async (err, body) => {
-      if (err) return json(res, 400, { error: err.message });
+      if (err || !body || typeof body !== 'object') {
+        return json(res, 400, { error: err?.message || 'send requires a JSON object' });
+      }
       const to = String(body.to || '').toLowerCase().trim();
       const from = String(body.from || '').toLowerCase().trim();
       const text = String(body.body || '').trim();
       if (!to || !from || !text) return json(res, 400, { error: 'to, from, body are required' });
-      if (text.length > MAX_BODY) return json(res, 413, { error: `body over ${MAX_BODY} chars — write it to the KB and send the path instead` });
+      if (text.length > MAX_BODY) return json(res, 413, { error: `body over ${MAX_BODY} chars` });
+      try {
+        if (parseEnvelope(text) && (to === 'human' || typeof body.to_session !== 'string'
+          || !body.to_session.trim() || typeof body.from_session !== 'string' || !body.from_session.trim())) {
+          return json(res, 400, { error: 'handoff requires exact sender and recipient sessions' });
+        }
+      } catch (e) {
+        return json(res, 400, { error: e.message });
+      }
 
       const msg = {
         id: nextId++,
@@ -393,10 +469,11 @@ const server = http.createServer((req, res) => {
   json(res, 404, {
     error: 'not found',
     endpoints: ['POST /send', 'GET /poll', 'GET /sessions', 'GET /messages', 'GET /health',
+                'GET /inbox', 'POST /ack', 'GET /receipts',
                 'POST /role/claim', 'GET /role/whois', 'POST /role/retire'],
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`[fleet-bus] listening on :${PORT}${TOKEN ? ' (token required for /send)' : ' (no auth — set FLEET_BUS_TOKEN to require one)'}`);
+server.listen(PORT, process.env.FLEET_BUS_HOST || undefined, () => {
+  console.log(`[fleet-bus] listening on :${server.address().port}${TOKEN ? ' (token required for /send)' : ' (no auth — set FLEET_BUS_TOKEN to require one)'}`);
 });

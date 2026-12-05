@@ -38,13 +38,13 @@ Delivery is long-poll, not WebSocket, on purpose — see [Why long-poll, not Web
 On any always-on machine:
 
 ```bash
-node scripts/fleet-bus-server.js --port 4100
-# or: PORT=4100 node scripts/fleet-bus-server.js
+FLEET_BUS_HOST=127.0.0.1 node scripts/fleet-bus-server.js --port=4100
+# For remote hosts, set FLEET_BUS_HOST to the server's private-network address.
 ```
 
 Keep it running the same way you'd keep any small service alive — a LaunchAgent (macOS), a systemd unit (Linux), or Task Scheduler (Windows). It's stateless and cheap; a restart just clears the ephemeral message queue.
 
-Optional auth: set `FLEET_BUS_TOKEN` before starting the server, and every sender must pass a matching `X-Fleet-Token` header (the client reads it from the same env var). Unset by default — like the rest of claude-fleet, this assumes a private Tailscale mesh as the trust boundary. Reads (`/poll`, `/sessions`, `/messages`, `/health`) are never gated.
+Set `FLEET_BUS_TOKEN` in the server and client environments to require a matching `X-Fleet-Token` on writes, receipt queries, and acknowledgment recovery. The original poll, history, session, and health endpoints remain readable by any client that can reach the service. Session IDs are caller-supplied labels and the token is shared, so the bus trusts clients on its network to use their own identity. Keep the port on loopback or restrict it to trusted peers on a private network. The listener address is unrestricted when `FLEET_BUS_HOST` is omitted.
 
 ### 2. Point every machine at it
 
@@ -90,6 +90,44 @@ Don't use `Monitor`'s native `ws:` mode against this server. See the gotcha belo
 node scripts/fleet-bus-client.js sessions             # fleet-wide "who's armed"
 node scripts/fleet-bus-client.js history --machine beta  # last 50 messages (debugging)
 ```
+
+## Git-pinned handoffs and explicit receipts
+
+Commit a UTF-8 JSON file at `fleet/handoffs/<name>.json` in a Git repo both sessions can read. Use nonempty strings for these five fields, and keep the packet under 16 KiB.
+
+```json
+{
+  "goal": "Confirm the route change",
+  "decisions": "Keep the existing fallback route",
+  "source": "dispatch.json at the same commit",
+  "evidence": "Unit tests passed on the sender's checkout",
+  "next_check": "Read dispatch.json and confirm the fallback route"
+}
+```
+
+From the sender's environment, with `FLEET_MACHINE_NAME=alpha`:
+
+```sh
+node scripts/fleet-bus-client.js send \
+  --to beta --to-session review --session dispatch \
+  --handoff "<full-commit-id>:fleet/handoffs/route.json" --repo /path/to/shared-repo
+```
+
+From the receiver's environment, with `FLEET_MACHINE_NAME=beta`:
+
+```sh
+node scripts/fleet-bus-client.js poll --session review
+node scripts/fleet-bus-client.js handoff-show "<ref-from-envelope>" \
+  --sha256 "<sha256-from-envelope>" --repo /path/to/shared-repo
+node scripts/fleet-bus-client.js ack --session review --id 1 \
+  --body "Checked dispatch.json. The fallback route is P17."
+```
+
+Use the actual message ID from `poll`. The sender can check the receipt with `node scripts/fleet-bus-client.js receipts --id 1`. The status moves from `queued` to `delivered` to `acknowledged`. The first accepted acknowledgment is retained if the receiver retries. Run `inbox --session review` to retrieve delivered messages that still need an acknowledgment. The receiving agent or its adapter decides when to acknowledge and what evidence to report.
+
+The bus sends the full commit ID, packet path, and SHA-256 as a text envelope. Fetch the commit before opening it on another machine. The bus keeps its queue and receipts in memory, so export any receipts you need to keep before restarting. The committed packet survives in Git.
+
+For custom integrations, `GET /poll?machine=&session=&waitSeconds=` reads messages; `GET /inbox?machine=&session=` reads delivered, unacknowledged messages. Post `{id, machine, session, body}` to `/ack`, and query `GET /receipts?id=` for status and timestamps.
 
 ## Messaging a human (Telegram, optional)
 
