@@ -305,8 +305,8 @@ node scripts/fleet-task.js beta "Review this PR" --model claude-sonnet-4-6
 
 #### Open a Claude session in Desktop from your terminal
 
-To install the command, run this once from your `claude-fleet` checkout with
-`~/.local/bin` on your PATH:
+On a Mac with Claude Desktop installed, make sure Node.js and `~/.local/bin`
+are on your PATH. Run this once from your `claude-fleet` checkout:
 
 ```bash
 mkdir -p "$HOME/.local/bin"
