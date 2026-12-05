@@ -45,7 +45,10 @@ async function receiverProof(packet, sourceBytes, nonce) {
   if (process.env.FLEET_DEMO_CODEX_MODEL) args.push('--model', process.env.FLEET_DEMO_CODEX_MODEL);
   args.push(prompt);
   try {
-    await run('codex', args, { cwd: receiverDir, timeout: 150000 });
+    const execution = run('codex', args, { cwd: receiverDir, timeout: 150000 });
+    // Codex can read piped stdin even when the task is passed as an argument.
+    execution.child.stdin?.end();
+    await execution;
     return fs.readFileSync(outputPath, 'utf8').trim();
   } catch (error) {
     if (error.killed) throw new Error('Codex timed out. Retry or choose a faster model with FLEET_DEMO_CODEX_MODEL.');
