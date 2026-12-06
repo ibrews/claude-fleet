@@ -279,6 +279,22 @@
     .fleet-viz-container { top: 0; }
   }
 
+  #handoff-mission { margin: 24px auto; max-width: 800px; scroll-margin: 18px; padding: clamp(16px, 4vw, 26px); background: linear-gradient(145deg, #141f23, #11131d 70%); }
+  .mission-link { display: inline-block; margin-top: 16px; color: #a0f5da; border-color: #35635d; }
+  #handoff-mission p { line-height: 1.55; margin: 8px 0; }
+  #handoff-mission a { color: #a0f5da; }
+  #mission-stage { margin: 18px 0 0; }
+  #mission-receipts li { margin: 8px 0; color: #a0f5da; line-height: 1.4; }
+  #handoff-mission summary { cursor: pointer; font-size: clamp(17px, 3vw, 23px); font-weight: 700; color: #a0f5da; }
+  .mission-route { display: flex; flex-wrap: wrap; gap: 8px; padding: 0; list-style: none; margin: 14px 0; }
+  .mission-route li { border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; }
+  .mission-route [aria-current="step"] { border-color: #61e2c3; background: #173234; color: #a0f5da; }
+  .mission-actions { display: grid; gap: 8px; margin: 12px 0; }
+  .mission-actions .btn { text-align: left; white-space: normal; line-height: 1.45; }
+  #mission-feedback { min-height: 1.5em; color: #f6d88b; }
+  #mission-receipts { padding-left: 20px; font-family: monospace; overflow-wrap: anywhere; }
+  #handoff-mission :focus-visible { outline: 2px solid #a0f5da; outline-offset: 3px; }
+
   /* ── Footer ── */
   .footer { text-align: center; padding: 40px 0; color: var(--dim); font-size: 13px; }
   .footer a { color: var(--accent); text-decoration: none; }
@@ -293,6 +309,7 @@
   <div class="header">
     <h1>Fleet <span>Commander</span></h1>
     <div class="tagline">Build your fleet. Dispatch tasks. Learn <a href="https://github.com/ibrews/claude-fleet" target="_blank" style="color:var(--accent);text-decoration:none;font-weight:600">claude-fleet</a> by playing.</div>
+    <a class="btn mission-link" href="#handoff-mission">Try the Claude → Codex → Neon mission</a>
     <!-- Interactive slideshow -->
     <div id="hero-slideshow" style="max-width:800px;margin:20px auto 0;position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--border);background:#070710;aspect-ratio:1200/630;cursor:pointer" onclick="heroNext()">
       <div id="hero-slides" style="position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:30px 40px">
@@ -316,6 +333,20 @@
     <div class="phase-indicator" id="phase-dots"></div>
   </div>
 
+  <details class="card" id="handoff-mission">
+    <summary>Play the handoff mission</summary>
+    <p>Take a harmless launch checklist from Claude to Codex to Gemini Neon. You control every handoff. The mission simulates agents and receipts in your browser.</p>
+    <ol class="mission-route" aria-label="Mission stages">
+      <li>Pack context</li><li>Route</li><li>Deliver</li><li>Acknowledge</li><li>Relay</li>
+    </ol>
+    <h3 id="mission-stage" tabindex="-1"></h3>
+    <p id="mission-brief"></p>
+    <div class="mission-actions" id="mission-actions"></div>
+    <p id="mission-feedback" role="status"></p>
+    <ol id="mission-receipts" aria-label="Simulated receipt trail"></ol>
+    <a href="https://github.com/ibrews/claude-fleet#readme">Run the real Fleet demo on your machine</a>
+  </details>
+
   <div id="game"></div>
 
   <!-- Change #11: Updated footer credit -->
@@ -328,6 +359,109 @@
 </div>
 
 <script>
+const handoffMission = [
+  {
+    title: 'Give Codex a place to start',
+    brief: 'Claude checked a sample launch checklist. Codex needs to verify the route independently. What should Claude send?',
+    choices: [
+      ['Paste the whole chat and ask Codex to infer the next step', 'A transcript leaves Codex hunting for the decision, the source, and what to check.'],
+      ['Pin the goal, decision, source, evidence, and next check to a Git commit', null],
+      ['Link to the latest branch and say “continue”', 'The branch can move. Pin the revision and tell Codex what to verify.'],
+    ],
+    receipt: 'Packet pinned · commit, packet path, and digest',
+  },
+  {
+    title: 'Address the handoff',
+    brief: 'Codex has two sessions on the same host. The launch reviewer has gone idle. Where should the packet go?',
+    choices: [
+      ['Send to the Codex launch-review session', null],
+      ['Broadcast to every session on the host', 'The session address identifies the intended reviewer and keeps this handoff from landing in unrelated work.'],
+    ],
+    receipt: '#1 Claude → Codex launch-review · queued',
+  },
+  {
+    title: 'Read the receipt',
+    brief: 'The launch-review listener polls and receives message #1. What does that tell Claude?',
+    choices: [
+      ['Codex has verified the launch route', 'Delivery shows the listener received the message. The agent still needs to check the pinned source.'],
+      ['The listener received the packet. The agent’s acknowledgment is pending.', null],
+    ],
+    receipt: '#1 · delivered · agent acknowledgment pending',
+  },
+  {
+    title: 'Close the first handoff',
+    brief: 'Act as Codex. The packet digest matches and the pinned checklist confirms the route. What should you do?',
+    choices: [
+      ['Send an explicit acknowledgment for message #1 from launch-review', null],
+      ['Mark the entire launch complete', 'Acknowledge this handoff using its message ID. The launch and its follow-up check are separate work.'],
+    ],
+    receipt: '#1 · acknowledged by Codex launch-review',
+  },
+  {
+    title: 'Relay the findings',
+    brief: 'Ask Gemini Neon for an independent check of the same sample. The scenario uses a configured adapter and a non-client fixture. What should travel with the request?',
+    choices: [
+      ['Send “looks good” and reuse the first acknowledgment', 'Gemini Neon needs the pinned evidence and its own request. Acknowledgments belong to individual messages.'],
+      ['Send the pinned context and a concrete check. Verify a new acknowledgment.', null],
+    ],
+    receipt: '#2 Codex → Gemini Neon · queued → delivered → acknowledged by Gemini Neon',
+  },
+];
+
+const mission = document.getElementById('handoff-mission');
+const missionHeading = document.getElementById('mission-stage');
+const missionBrief = document.getElementById('mission-brief');
+const missionActions = document.getElementById('mission-actions');
+const missionFeedback = document.getElementById('mission-feedback');
+const missionReceipts = document.getElementById('mission-receipts');
+let missionStep = 0;
+
+function renderHandoffMission() {
+  const stage = handoffMission[missionStep];
+  missionFeedback.textContent = '';
+  missionActions.replaceChildren();
+  mission.querySelectorAll('.mission-route li').forEach((item, index) => {
+    item.removeAttribute('aria-current');
+    if (index === missionStep) item.setAttribute('aria-current', 'step');
+  });
+  missionHeading.textContent = stage ? stage.title : 'Handoff complete';
+  missionBrief.textContent = stage ? stage.brief :
+    'You sent a pinned brief to a specific session and checked an explicit acknowledgment for each hop. The independent check traveled with enough context to start from the source.';
+  const choices = stage ? stage.choices : [['Replay the mission', null]];
+  for (const [label, feedback] of choices) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn';
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      if (feedback) {
+        missionFeedback.textContent = feedback;
+        return;
+      }
+      if (stage) {
+        const receipt = document.createElement('li');
+        receipt.textContent = stage.receipt;
+        missionReceipts.append(receipt);
+        missionStep++;
+      } else {
+        missionStep = 0;
+        missionReceipts.replaceChildren();
+      }
+      renderHandoffMission();
+      missionHeading.focus();
+    });
+    missionActions.append(button);
+  }
+}
+
+function openLinkedMission() {
+  if (location.hash === '#handoff-mission') mission.open = true;
+}
+window.addEventListener('hashchange', openLinkedMission);
+document.querySelector('.mission-link').addEventListener('click', () => { mission.open = true; });
+openLinkedMission();
+renderHandoffMission();
+
 // ── Audio System (Web Audio API chiptune) ──
 const AudioCtx = window.AudioContext || window.webkitAudioContext;
 let audioCtx = null;

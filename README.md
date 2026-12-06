@@ -283,7 +283,7 @@ git add inbox/ && git commit -m "test: ping beta" && git push
 
 ## Try It — Fleet Commander
 
-**[🎮 Launch Fleet Commander](https://ibrews.github.io/claude-fleet/docs/fleet-commander.html)** — an interactive browser game that teaches the full claude-fleet architecture by having you build and manage your own fleet. No installation required.
+**[🎮 Launch Fleet Commander](https://ibrews.github.io/claude-fleet/docs/fleet-commander.html)** — an interactive browser game that teaches the full claude-fleet architecture by having you build and manage your own fleet. No installation required. Start with the [handoff mission](https://ibrews.github.io/claude-fleet/docs/fleet-commander.html#handoff-mission) to practice passing pinned context from Claude to Codex to Gemini Neon and checking simulated delivery and agent acknowledgments.
 
 **Features:**
 - Name your company, spec your machines (OS, GPU, role)
